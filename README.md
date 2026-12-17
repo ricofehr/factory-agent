@@ -3,7 +3,9 @@
 A reusable GitHub Actions workflow that turns a labelled GitHub issue into a pull request written
 by an agent: Claude Code, headless, on self-hosted runners labelled `yakir`. It plans with
 OpenSpec, waits for approval unless told not to, implements, verifies, lints, reviews, and opens a
-pull request. **It never merges.**
+pull request. **The agent never merges.** Two more reusable workflows carry the pull request the
+rest of the way: the [merge gate](#merge-gate) merges it once every check is green, and the
+[build](#build) turns the merge into an image pinned by digest in a deployments repository.
 
 The repository holds no secret. Enrolled repositories pass their own.
 
@@ -16,6 +18,7 @@ The repository holds no secret. Enrolled repositories pass their own.
 | `factory:auto` | someone with write access | No wait: the plan run goes straight on to apply. |
 | `factory:claude` | someone with write access | Use the Claude subscription instead of the local model. |
 | `factory:failed` | the engine | The run stopped; the reason and the run log are in a comment. |
+| `factory:hold` | someone with write access, on the issue or the pull request | The merge gate leaves the pull request alone until the label is removed. |
 
 Only people with write access count: a run starts only on a label they add, only on an issue
 they opened, `factory:auto` and `factory:claude` count only if they added them, and only their
@@ -103,7 +106,7 @@ jobs:
       claude-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 ```
 
-Plus the eight `factory*` labels, and the `factory-author` GitHub App installed on the repository
+Plus the nine `factory*` labels, and the `factory-author` GitHub App installed on the repository
 with Contents, Issues and Pull requests read and write. Pushes made with the run's own
 `GITHUB_TOKEN` would not start CI, which is why the engine writes as the App.
 
@@ -121,11 +124,111 @@ limit. A run the model API ended is reported with the HTTP status and error type
 The redacted transcript is kept as a workflow artifact for 14 days; on a public repository,
 artifacts are public.
 
+## Merge gate
+
+`merge-gate.yml` squash-merges, as the App, every open pull request that meets all of these:
+- opened by the App from `factory/issue-<n>-*` into the default branch, from the same repository;
+- no longer a proposal (not a draft, no `[factory proposal]` title), with the issue at `factory:in-review`;
+- every commit authored by the App. A person who pushes to the branch takes the merge over;
+- mergeable, every check named in `required-checks` present on the head commit and successful
+  (a job that has not started has no check run yet, and a skipped one proves nothing), and every
+  other check run and commit status completed green (success, neutral or skipped), the gate's
+  own aside;
+- no `factory:hold` on the pull request or the issue.
+
+The merge names the head commit it checked, so a push in between makes it fail. Then the issue's
+`factory*` labels are removed. The gate reads with the run's own token (checks, statuses) and
+writes with the App's (merge, labels). It reads the API only: no pull request is checked out.
+Merging as the App is what makes the merge's push start the repository's workflows.
+
+A repository where the App is not installed gets no token, so the gate merges nothing there.
+Install the App only on repositories whose agent pull requests may merge unattended.
+
+```yaml
+# .github/workflows/merge-gate.yml
+name: merge-gate
+on:
+  workflow_run:
+    workflows: [lint]          # every CI workflow that runs on pull requests
+    types: [completed]
+  pull_request_target:
+    types: [ready_for_review, labeled, unlabeled, edited]
+  issues:
+    types: [labeled, unlabeled]
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  checks: read
+  statuses: read
+  id-token: write   # lets the engine locate its own commit
+concurrency:
+  group: merge-gate
+jobs:
+  merge-gate:   # the job id is the prefix of the gate's own check runs
+    uses: ricofehr/factory-agent/.github/workflows/merge-gate.yml@<commit sha> # v0.2.0
+    with:
+      required-checks: lint    # every CI job: each must exist on the head commit and succeed
+    secrets:
+      app-client-id: ${{ secrets.FACTORY_APP_CLIENT_ID }}
+      app-private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+```
+
+Every trigger runs the default branch's copy of the caller, never a pull request's.
+
+## Build
+
+`build.yml` runs on a push to the default branch. It needs:
+- a runner labelled `yakir-build` whose job pods may reach a BuildKit daemon;
+- a registry the daemon may push to;
+- a deployments repository where the App is installed.
+
+| Job | Runs on | What it does |
+|---|---|---|
+| `image` | `yakir-build`, in a job container | Builds the Dockerfile with `buildctl` (pinned by SHA-256) against the daemon, with `APP_VERSION` = the commit and `SOURCE_DATE_EPOCH` = its time, to an OCI archive. Trivy (pinned) fails it on a HIGH or CRITICAL finding that has a fix. It then builds again, cached, pushing `<registry>/factory/<app>:<sha>`, and fails unless the pushed digest is the scanned one. |
+| `bump` | `yakir` | Sets the one `tag:` line of `apps/<app>/values.yaml` in the deployments repository to `<sha>@sha256:<digest>` (`scripts/bump.js`). It pushes branch `bump/<app>`, always the default branch plus that commit, as the App, and opens a pull request unless one is open. |
+
+The registry credentials reach `buildctl` only; BuildKit passes them to the daemon per session,
+so no `RUN` step sees them.
+
+```yaml
+# .github/workflows/build.yml
+name: build
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  id-token: write   # lets the engine locate its own commit (bump job)
+concurrency:
+  group: build
+jobs:
+  build:
+    uses: ricofehr/factory-agent/.github/workflows/build.yml@<commit sha> # v0.2.0
+    with:
+      registry: ${{ vars.FACTORY_REGISTRY }}   # a variable: the host stays out of git
+    secrets:
+      registry-user: ${{ secrets.FACTORY_REGISTRY_USER }}
+      registry-password: ${{ secrets.FACTORY_REGISTRY_PASSWORD }}
+      app-client-id: ${{ secrets.FACTORY_APP_CLIENT_ID }}
+      app-private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+```
+
+| Input | Default | |
+|---|---|---|
+| `registry` | required | The registry host |
+| `app` | the repository's name | The image `factory/<app>` and the directory `apps/<app>` |
+| `dockerfile`, `context` | `Dockerfile`, `.` | |
+| `buildkit-address` | the in-cluster daemon's Service | |
+| `deployments-repository` | `factory-deployments` | Under the same owner |
+
 ## Layout
 
 | Path | What |
 |---|---|
 | `.github/workflows/agent.yml` | The reusable workflow: authorize, plan, apply, and their publish jobs |
+| `.github/workflows/merge-gate.yml`, `scripts/merge-gate.js` | The merge gate |
+| `.github/workflows/build.yml`, `scripts/bump.js` | The image build and the digest bump |
 | `.github/actions/setup/` | Toolchain, repository setup, branch and start point |
 | `toolchain/` | The agent's CLI tools, locked |
 | `scripts/run-agent.sh` | Runs `claude -p` on one phase with the chosen backend and limits |
