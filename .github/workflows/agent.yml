@@ -1,0 +1,365 @@
+# The factory's issue agent, called by an enrolled repository's caller workflow
+# on `issues: labeled`. See README.md for the labels and the caller.
+#
+# authorize      no model. Decides from the label event whether this is a plan
+#                run, an apply run or nothing; renders the issue for the agent.
+# plan, apply    the model, in a job pod, with a read-only checkout and no GitHub
+#                write token: it hands back a diff and a result file.
+# *-publish      no model. Validates the diff, commits and pushes it, and does
+#                every comment, label and pull request, with a token minted there.
+#
+# Anything running in the model's job can be read or rewritten by the model, so
+# the write token never enters it. Nothing here merges.
+name: factory-agent
+
+on:
+  workflow_call:
+    inputs:
+      setup-command:
+        description: Command run in the repository before the agent, to install its linters and test tools
+        type: string
+        default: ""
+      llm-url:
+        description: LiteLLM's Anthropic-compatible endpoint, reached from the job pod
+        type: string
+        default: http://llm-gateway-litellm.ai-llm.svc.cluster.local:4000
+      llm-model:
+        description: The only model the local backend asks for
+        type: string
+        default: qwen3-coder-next
+    secrets:
+      app-client-id:
+        description: Client ID of the factory-author GitHub App
+        required: true
+      app-private-key:
+        description: Private key of the factory-author GitHub App
+        required: true
+      llm-key:
+        description: The repository's LiteLLM virtual key (local backend)
+        required: false
+      claude-oauth-token:
+        description: Subscription token from `claude setup-token` (factory:claude)
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  # Fixed by the engine, not by callers. The time limits are the minutes given
+  # to run-agent.sh below, and the jobs' timeout-minutes.
+  PLAN_MAX_TURNS: 150
+  APPLY_MAX_TURNS: 400
+
+jobs:
+  authorize:
+    runs-on: yakir
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Only here, where no model runs: the token's claims name this engine's commit.
+      id-token: write
+    outputs:
+      action: ${{ steps.decide.outputs.action }}
+      backend: ${{ steps.decide.outputs.backend }}
+      auto: ${{ steps.decide.outputs.auto }}
+      engine-repository: ${{ steps.engine.outputs.repository }}
+      engine-sha: ${{ steps.engine.outputs.sha }}
+      branch: ${{ steps.decide.outputs.branch }}
+      change: ${{ steps.decide.outputs.change }}
+      branch-exists: ${{ steps.decide.outputs.branch-exists }}
+      default-branch: ${{ steps.decide.outputs.default-branch }}
+      start-sha: ${{ steps.decide.outputs.start-sha }}
+      trigger: ${{ steps.decide.outputs.trigger }}
+      trigger-at: ${{ steps.decide.outputs.trigger-at }}
+    steps:
+      - id: engine
+        name: Locate this engine's commit
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          # Prompts and scripts then always come from the commit of this file.
+          script: |
+            const jwt = await core.getIDToken();
+            const claims = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString());
+            const [repository] = claims.job_workflow_ref.split('/.github/');
+            core.setOutput('repository', repository);
+            core.setOutput('sha', claims.job_workflow_sha);
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.engine.outputs.repository }}
+          ref: ${{ steps.engine.outputs.sha }}
+          path: engine
+          persist-credentials: false
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-contents: read
+          permission-issues: write
+      - id: decide
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          script: |
+            const authorize = require(`${process.env.GITHUB_WORKSPACE}/engine/scripts/authorize.js`);
+            await authorize({ github, context, core, appSlug: process.env.APP_SLUG });
+        env:
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+      - if: steps.decide.outputs.action != 'none'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-input
+          path: input/
+          retention-days: 3
+          overwrite: true
+
+  plan:
+    needs: authorize
+    if: needs.authorize.outputs.action == 'plan'
+    runs-on: yakir
+    # The agent's 85 minutes, plus setup (at most 15) and installs.
+    timeout-minutes: 115
+    permissions:
+      contents: read
+    # A job pod in the repository's job namespace: the only place that reaches
+    # the LLM gateway. The runner pod, shared by every repository, does not.
+    container:
+      image: docker.io/library/node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
+    env:
+      FACTORY_BACKEND: ${{ needs.authorize.outputs.backend }}
+      FACTORY_CHANGE: ${{ needs.authorize.outputs.change }}
+      FACTORY_BRANCH: ${{ needs.authorize.outputs.branch }}
+      FACTORY_DEFAULT_BRANCH: ${{ needs.authorize.outputs.default-branch }}
+      # Decided outside the model's reach: the tip authorize saw.
+      FACTORY_START_SHA: ${{ needs.authorize.outputs.start-sha }}
+    steps:
+      - &base
+        name: Base packages
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git ca-certificates curl xz-utils procps >/dev/null
+          # The model runs as this user: it cannot read root's processes, the
+          # runner's files or the engine, only the repository's checkout. Not
+          # 1000 (the image's node user) nor 1001 (the runner's, which owns the
+          # workspace in kubernetes mode).
+          useradd --uid 20001 --user-group --create-home --shell /bin/bash agent
+      - &engine-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ needs.authorize.outputs.engine-repository }}
+          ref: ${{ needs.authorize.outputs.engine-sha }}
+          path: engine
+          persist-credentials: false
+      # The run's own read-only token, not kept on disk: the model can read
+      # anything in this job.
+      # On the default branch: the setup command runs as root, so it runs the
+      # reviewed version of the repository; setup then moves to the start commit.
+      - &repo-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          ref: ${{ needs.authorize.outputs.default-branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - &input
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: factory-input
+          path: repo/.factory
+      - &setup
+        id: setup
+        uses: ./engine/.github/actions/setup
+        with:
+          setup-command: ${{ inputs.setup-command }}
+          branch: ${{ needs.authorize.outputs.branch }}
+      - name: Run the agent
+        working-directory: repo
+        # Only the credential of the chosen backend enters the job.
+        env: &agent-env
+          FACTORY_LLM_URL: ${{ inputs.llm-url }}
+          FACTORY_LLM_MODEL: ${{ inputs.llm-model }}
+          FACTORY_LLM_KEY: ${{ needs.authorize.outputs.backend == 'qwen' && secrets.llm-key || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.authorize.outputs.backend == 'claude' && secrets.claude-oauth-token || '' }}
+        shell: &root-shell /bin/bash --noprofile --norc -eo pipefail {0}
+        run: /bin/bash /opt/factory-engine/scripts/run-agent.sh plan "$PLAN_MAX_TURNS" 85
+      - &handoff
+        id: handoff
+        name: Hand the work over
+        if: always() && steps.setup.outcome == 'success'
+        working-directory: repo
+        env: *agent-env
+        shell: *root-shell
+        # A clean environment: nothing the setup command set (a loader
+        # variable, say) applies to root here.
+        run: >-
+          /usr/bin/env -i PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          RUNNER_TEMP="$RUNNER_TEMP" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" FACTORY_START_SHA="$FACTORY_START_SHA"
+          FACTORY_LLM_KEY="$FACTORY_LLM_KEY" CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN"
+          /bin/bash /opt/factory-engine/scripts/handoff.sh
+      # Only once no agent process is left: this action holds the run's tokens.
+      - &output
+        if: always() && steps.handoff.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-output-${{ github.job }}
+          path: factory-output/
+          retention-days: 14
+          # The handoff always writes a diff or a failure: nothing found means
+          # the path is wrong, which must not pass for an empty result.
+          if-no-files-found: error
+          overwrite: true
+      # Root never runs git in the agent's checkout: actions/checkout's own
+      # post-step would, and the agent controls that repository's git config.
+      - &remove-checkout
+        name: Remove the agent's checkout
+        if: always()
+        shell: *root-shell
+        # Kill first, then rename: the post-step looks for repo/.git/config,
+        # and the rename is atomic in a root-owned directory.
+        run: |
+          /usr/bin/setpriv --reuid=agent --regid=agent --init-groups /bin/kill -KILL -1 2> /dev/null || true
+          if [[ -e repo ]]; then
+            /bin/mv repo "$RUNNER_TEMP/agent-checkout-removed"
+            /bin/rm -rf "$RUNNER_TEMP/agent-checkout-removed"
+          fi
+
+  plan-publish:
+    needs: [authorize, plan]
+    if: always() && needs.plan.result != 'skipped'
+    runs-on: yakir
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      next: ${{ steps.publish.outputs.next }}
+      head-sha: ${{ steps.publish.outputs.head-sha }}
+    steps:
+      - &publish-engine
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ needs.authorize.outputs.engine-repository }}
+          ref: ${{ needs.authorize.outputs.engine-sha }}
+          path: engine
+          persist-credentials: false
+      # A failed checkout still reaches publish.js, which reports on the issue.
+      - continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          ref: ${{ needs.authorize.outputs.default-branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch the agent's output
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: factory-output-plan
+          path: output
+      # Minted after the agent, so it cannot expire during a long run.
+      - &publish-app
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+      - id: publish
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          script: |
+            const publish = require(`${process.env.GITHUB_WORKSPACE}/engine/scripts/publish.js`);
+            await publish({ github, context, core, exec });
+        env:
+          FACTORY_PHASE: plan
+          AGENT_RESULT: ${{ needs.plan.result }}
+          FACTORY_START_SHA: ${{ needs.authorize.outputs.start-sha }}
+          FACTORY_BRANCH_EXISTED: ${{ needs.authorize.outputs.branch-exists }}
+          FACTORY_AUTO: ${{ needs.authorize.outputs.auto }}
+          FACTORY_BRANCH: ${{ needs.authorize.outputs.branch }}
+          FACTORY_CHANGE: ${{ needs.authorize.outputs.change }}
+          FACTORY_DEFAULT_BRANCH: ${{ needs.authorize.outputs.default-branch }}
+          FACTORY_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          TRIGGER_LABEL: ${{ needs.authorize.outputs.trigger }}
+          TRIGGER_AT: ${{ needs.authorize.outputs.trigger-at }}
+
+  apply:
+    needs: [authorize, plan-publish]
+    # Approved by label, or straight after a plan run on a factory:auto issue.
+    if: >-
+      !cancelled() && needs.authorize.result == 'success' && (needs.authorize.outputs.action == 'apply'
+      || (needs.plan-publish.result == 'success' && needs.plan-publish.outputs.next == 'apply'))
+    runs-on: yakir
+    # The agent's 175 minutes, plus setup (at most 15) and installs.
+    timeout-minutes: 205
+    permissions:
+      contents: read
+    container:
+      image: docker.io/library/node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
+    env:
+      FACTORY_BACKEND: ${{ needs.authorize.outputs.backend }}
+      FACTORY_CHANGE: ${{ needs.authorize.outputs.change }}
+      FACTORY_BRANCH: ${{ needs.authorize.outputs.branch }}
+      FACTORY_DEFAULT_BRANCH: ${{ needs.authorize.outputs.default-branch }}
+      # The commit the auto path's plan just pushed, or the tip authorize saw.
+      FACTORY_START_SHA: ${{ needs.plan-publish.outputs.head-sha || needs.authorize.outputs.start-sha }}
+    steps:
+      - *base
+      - *engine-checkout
+      - *repo-checkout
+      - *input
+      - *setup
+      - name: Run the agent
+        working-directory: repo
+        env: *agent-env
+        shell: *root-shell
+        run: /bin/bash /opt/factory-engine/scripts/run-agent.sh apply "$APPLY_MAX_TURNS" 175
+      - *handoff
+      - *output
+      - *remove-checkout
+
+  apply-publish:
+    needs: [authorize, plan-publish, apply]
+    if: always() && needs.apply.result != 'skipped'
+    runs-on: yakir
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - *publish-engine
+      - continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          ref: ${{ needs.authorize.outputs.default-branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch the agent's output
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: factory-output-apply
+          path: output
+      - *publish-app
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          script: |
+            const publish = require(`${process.env.GITHUB_WORKSPACE}/engine/scripts/publish.js`);
+            await publish({ github, context, core, exec });
+        env:
+          FACTORY_PHASE: apply
+          AGENT_RESULT: ${{ needs.apply.result }}
+          FACTORY_START_SHA: ${{ needs.plan-publish.outputs.head-sha || needs.authorize.outputs.start-sha }}
+          FACTORY_BRANCH_EXISTED: ${{ needs.plan-publish.outputs.head-sha != '' || needs.authorize.outputs.branch-exists == 'true' }}
+          FACTORY_AUTO: ${{ needs.authorize.outputs.auto }}
+          FACTORY_BRANCH: ${{ needs.authorize.outputs.branch }}
+          FACTORY_CHANGE: ${{ needs.authorize.outputs.change }}
+          FACTORY_DEFAULT_BRANCH: ${{ needs.authorize.outputs.default-branch }}
+          FACTORY_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          TRIGGER_LABEL: ${{ needs.authorize.outputs.trigger }}
+          TRIGGER_AT: ${{ needs.authorize.outputs.trigger-at }}

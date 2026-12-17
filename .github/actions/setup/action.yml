@@ -1,0 +1,114 @@
+name: factory-agent setup
+description: >-
+  Installs the locked agent toolchain, runs the repository's own setup command,
+  moves the repository to the start commit, keeps root's own copy of it, and
+  hands the checkout to the unprivileged agent user, after checking that the
+  agent can write nothing else.
+inputs:
+  setup-command:
+    description: Command run in the repository to install its linters and test tools
+    required: false
+    default: ""
+  branch:
+    description: The issue's branch, factory/issue-<n>-<slug>
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Agent toolchain, and the engine out of the agent's reach
+      shell: bash
+      # Root-owned copies outside the workspace: the runner copies the
+      # workspace back after every step, and the agent must not reach what
+      # root runs later.
+      run: |
+        cp -r "$GITHUB_WORKSPACE/engine" /opt/factory-engine
+        cp -r /opt/factory-engine/toolchain /opt/factory-toolchain
+        npm ci --prefix /opt/factory-toolchain --no-fund --no-audit --loglevel=error
+        echo "/opt/factory-toolchain/node_modules/.bin" >> "$GITHUB_PATH"
+    - name: Repository setup
+      if: inputs.setup-command != ''
+      shell: bash
+      working-directory: repo
+      env:
+        SETUP_COMMAND: ${{ inputs.setup-command }}
+        # Copies, not hard links into root's caches: the checkout is handed
+        # to the agent user next.
+        UV_LINK_MODE: copy
+        npm_config_package_import_method: copy
+      # Runs as root on the default branch's reviewed code. Tracked files it
+      # rewrites (a lock file) are restored: they are not the agent's work.
+      run: |
+        timeout 15m bash -c "$SETUP_COMMAND"
+        git checkout --quiet -- .
+    - name: Start point, and the checkout handed to the agent user
+      shell: bash
+      working-directory: repo
+      env:
+        BRANCH: ${{ inputs.branch }}
+      run: |
+        state="$RUNNER_TEMP/factory-state"
+        mkdir -p "$state"
+        chmod 700 "$state"
+        # The issue, the result and the agent's log live here, never in a diff.
+        echo ".factory/" >> .git/info/exclude
+        git checkout --quiet --force -B "$BRANCH" "$FACTORY_START_SHA"
+        git ls-files --others --exclude-standard -z > "$state/setup-untracked"
+        # Root's own copy of the repository, taken before the agent runs: the
+        # handoff diffs the agent's files against it and never uses the
+        # agent's .git, whose config could make git run commands.
+        cp -a .git "$state/git"
+        # A hard link would hand the agent a file that also lives elsewhere.
+        linked="$(find . -type f -links +1 -print -quit)"
+        if [[ -n "$linked" ]]; then
+          echo "the checkout holds hard-linked files (first: $linked): install with copies" >&2
+          exit 1
+        fi
+        chown -R agent:agent .
+    - name: Nothing outside the checkout is the agent's
+      shell: bash
+      working-directory: repo
+      # The runner's own uid owns parts of the job pod (the Node runtime, the
+      # workspace): give them to root, then prove the agent can write nothing
+      # root will run or read later.
+      run: |
+        chown -R root:root /__e /opt/factory-engine /opt/factory-toolchain
+        chmod -R go-w /__e /opt/factory-engine /opt/factory-toolchain
+        chown root:root /__w /github "$GITHUB_WORKSPACE" "$(dirname "$GITHUB_WORKSPACE")"
+        chmod 0755 /__w /github "$GITHUB_WORKSPACE" "$(dirname "$GITHUB_WORKSPACE")"
+        report="$RUNNER_TEMP/factory-guard.txt"
+        # Every writable path but the checkout; unreadable directories are
+        # pruned (the agent cannot reach below them either).
+        setpriv --reuid=agent --regid=agent --init-groups \
+          find /__w /__e /github /opt \( -writable ! -path "$PWD" ! -path "$PWD/*" -print \) , \
+          \( -type d ! -readable -prune \) > "$report"
+        # Root steps after this one resolve commands through PATH, and read
+        # variables set by the setup command: none may lead into the agent's reach.
+        IFS=: read -r -a entries <<< "$PATH"
+        for entry in "${entries[@]}"; do
+          real="$(realpath -m -- "$entry")"
+          case "$real" in
+            "$GITHUB_WORKSPACE"* | /home/agent*) echo "PATH entry $entry" >> "$report" ;;
+          esac
+          # The entry and every ancestor: a missing entry or a writable parent
+          # would let the agent create or swap it.
+          dir="$real"
+          while :; do
+            if [[ -e "$dir" ]] && setpriv --reuid=agent --regid=agent --init-groups test -w "$dir"; then
+              echo "PATH entry $entry (writable: $dir)" >> "$report"
+            fi
+            [[ "$dir" == / ]] && break
+            dir="$(dirname "$dir")"
+          done
+        done
+        # Loader variables would make root's tools load files the agent writes.
+        env -0 | grep -z -E '^(NODE_OPTIONS|NODE_PATH|LD_[A-Z_]+|BASH_ENV|ENV|GIT_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP)=' \
+          | tr '\0' '\n' | sed 's/=.*//; s/^/loader variable /' >> "$report" || true
+        env -0 | grep -z -v -E '^(PWD|OLDPWD)=' | grep -z -E "=.*($PWD|/home/agent)" | tr '\0' '\n' \
+          | sed 's/=.*//; s/^/variable /' >> "$report" || true
+        if [[ -s "$report" ]]; then
+          echo "the agent user could reach what root uses later:" >&2
+          head -n 20 "$report" >&2
+          exit 1
+        fi
+        claude --version
+        openspec --version

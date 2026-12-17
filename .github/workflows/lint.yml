@@ -21,3 +21,18 @@ jobs:
           persist-credentials: false
       - name: Shell lint
         run: git ls-files -z '*.sh' '*.bash' | xargs -0 -r shellcheck
+      - name: Workflow lint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLo "$RUNNER_TEMP/$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --quiet
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+      - name: Script syntax
+        run: for f in scripts/*.js; do node --check "$f"; done
+      - name: Script tests
+        run: node --test tests/*.test.js
