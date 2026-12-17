@@ -1,0 +1,88 @@
+# The factory's merge gate, called by an enrolled repository whenever a check
+# completes or a factory label moves. It squash-merges the agent's ready pull
+# requests whose head commit is green, as the factory-author App, so that the
+# merge's push starts the repository's own workflows (the build). See README.md.
+#
+# Only GitHub's API is read: no pull request is checked out and nothing it holds
+# runs here. A repository where the App is not installed gets no token, so the
+# gate cannot merge there.
+name: factory-merge-gate
+
+on:
+  workflow_call:
+    inputs:
+      self-check-prefix:
+        description: >-
+          Name prefix of the gate's own check runs (the caller's job id), left out
+          of the checks a merge waits for
+        type: string
+        default: merge-gate
+      required-checks:
+        description: >-
+          Comma-separated check names that must exist on the head commit and have
+          succeeded (skipped does not count); list every CI job of the repository
+        type: string
+        required: true
+    secrets:
+      app-client-id:
+        description: Client ID of the factory-author GitHub App
+        required: true
+      app-private-key:
+        description: Private key of the factory-author GitHub App
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: yakir
+    timeout-minutes: 10
+    # The run's own token only reads; the App's merges.
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      checks: read
+      statuses: read
+      # The token's claims name this engine's commit, whose script runs.
+      id-token: write
+    steps:
+      - id: engine
+        name: Locate this engine's commit
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const jwt = await core.getIDToken();
+            const claims = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString());
+            const [repository] = claims.job_workflow_ref.split('/.github/');
+            core.setOutput('repository', repository);
+            core.setOutput('sha', claims.job_workflow_sha);
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.engine.outputs.repository }}
+          ref: ${{ steps.engine.outputs.sha }}
+          path: engine
+          persist-credentials: false
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const mergeGate = require(`${process.env.GITHUB_WORKSPACE}/engine/scripts/merge-gate.js`);
+            const writer = getOctokit(process.env.APP_TOKEN);
+            const required = process.env.REQUIRED.split(',').map((c) => c.trim()).filter(Boolean);
+            if (!required.length) throw new Error('required-checks names no check');
+            await mergeGate({ reader: github, writer, context, core, appSlug: process.env.APP_SLUG,
+              selfPrefix: process.env.SELF_PREFIX, required });
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          SELF_PREFIX: ${{ inputs.self-check-prefix }}
+          REQUIRED: ${{ inputs.required-checks }}

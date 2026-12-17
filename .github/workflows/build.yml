@@ -1,0 +1,250 @@
+# The factory's image build, called by an enrolled repository on a push to its
+# default branch. See README.md.
+#
+# image  on the repository's build scale set (runs-on: yakir-build): every step
+#        in a job pod carrying the label the cluster's BuildKit daemon admits.
+#        Builds the Dockerfile reproducibly, scans it with Trivy, pushes it to
+#        the registry, and checks the pushed digest is the scanned one.
+# bump   no build tools: opens or updates the pull request that pins the new
+#        digest in the deployments repository, as the factory-author App.
+#
+# Registry credentials reach buildctl only. BuildKit hands them to the daemon
+# per session, so no RUN step of the Dockerfile sees them.
+name: factory-build
+
+on:
+  workflow_call:
+    inputs:
+      registry:
+        description: The registry host (the caller's FACTORY_REGISTRY variable; never committed)
+        type: string
+        required: true
+      app:
+        description: >-
+          The app's name, its image factory/<app> and its directory apps/<app> in
+          the deployments repository; empty for the repository's name
+        type: string
+        default: ""
+      dockerfile:
+        description: Path of the Dockerfile, relative to the repository root
+        type: string
+        default: Dockerfile
+      context:
+        description: Build context, relative to the repository root
+        type: string
+        default: .
+      buildkit-address:
+        description: The cluster's BuildKit daemon
+        type: string
+        default: tcp://buildkitd.ai-build.svc.cluster.local:1234
+      deployments-repository:
+        description: The deployments repository, under the same owner
+        type: string
+        default: factory-deployments
+    secrets:
+      registry-user:
+        required: true
+      registry-password:
+        required: true
+      app-client-id:
+        description: Client ID of the factory-author GitHub App
+        required: true
+      app-private-key:
+        description: Private key of the factory-author GitHub App
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  APP: ${{ inputs.app || github.event.repository.name }}
+  BUILDKIT_VERSION: v0.34.2
+  BUILDKIT_SHA256: b9f18b8e37eb450e9e5df03117045237cdd12d3c4a0034ffeeaa857852a15e13
+  TRIVY_VERSION: 0.77.0
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+
+jobs:
+  image:
+    # Only the default branch builds: nothing unreviewed shares the daemon.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: yakir-build
+    timeout-minutes: 45
+    container:
+      image: docker.io/library/node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    # Steps in a job container default to sh; these use bash.
+    defaults:
+      run:
+        shell: bash --noprofile --norc -eo pipefail {0}
+    env:
+      IMAGE: ${{ inputs.registry }}/factory/${{ inputs.app || github.event.repository.name }}:${{ github.sha }}
+    steps:
+      - name: Tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates curl git jq >/dev/null
+          fetch() {
+            curl -fsSLo /tmp/archive.tar.gz "$1"
+            echo "$2  /tmp/archive.tar.gz" | sha256sum --check --quiet
+            tar -xzf /tmp/archive.tar.gz -C /usr/local/bin --strip-components="$3" "$4"
+          }
+          fetch "https://github.com/moby/buildkit/releases/download/${BUILDKIT_VERSION}/buildkit-${BUILDKIT_VERSION}.linux-amd64.tar.gz" \
+            "$BUILDKIT_SHA256" 1 bin/buildctl
+          fetch "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            "$TRIVY_SHA256" 0 trivy
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        env:
+          BUILDKIT_HOST: ${{ inputs.buildkit-address }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+        run: |
+          git config --global --add safe.directory "$PWD"
+          epoch="$(git log -1 --format=%ct)"
+          # The same build twice: once to a file for the scan, once pushed. The
+          # second is cached and, timestamps pinned, yields the same image.
+          {
+            echo "--frontend=dockerfile.v0"
+            echo "--local=context=${CONTEXT}"
+            echo "--local=dockerfile=$(dirname "$DOCKERFILE")"
+            echo "--opt=filename=$(basename "$DOCKERFILE")"
+            echo "--opt=build-arg:APP_VERSION=${GITHUB_SHA}"
+            echo "--opt=build-arg:SOURCE_DATE_EPOCH=${epoch}"
+          } > "$RUNNER_TEMP/build-args"
+          mapfile -t args < "$RUNNER_TEMP/build-args"
+          buildctl build "${args[@]}" --metadata-file "$RUNNER_TEMP/scanned.json" \
+            --output "type=oci,dest=$RUNNER_TEMP/image.tar,rewrite-timestamp=true"
+      - name: Scan
+        run: |
+          trivy image --quiet --input "$RUNNER_TEMP/image.tar" --severity HIGH,CRITICAL --format table \
+            --output "$RUNNER_TEMP/scan.txt"
+          { echo '### Trivy (HIGH, CRITICAL)'; echo '```'; cat "$RUNNER_TEMP/scan.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # Only a finding with a fix stops the push.
+          trivy image --quiet --input "$RUNNER_TEMP/image.tar" --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 1 --format table
+      - id: push
+        name: Push
+        env:
+          BUILDKIT_HOST: ${{ inputs.buildkit-address }}
+          REGISTRY: ${{ inputs.registry }}
+          REGISTRY_USER: ${{ secrets.registry-user }}
+          REGISTRY_PASSWORD: ${{ secrets.registry-password }}
+        run: |
+          DOCKER_CONFIG="$(mktemp -d)"
+          export DOCKER_CONFIG
+          auth="$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PASSWORD" | base64 -w0)"
+          jq -n --arg r "$REGISTRY" --arg a "$auth" '{auths: {($r): {auth: $a}}}' > "$DOCKER_CONFIG/config.json"
+          mapfile -t args < "$RUNNER_TEMP/build-args"
+          buildctl build "${args[@]}" --metadata-file "$RUNNER_TEMP/pushed.json" \
+            --output "type=image,name=${IMAGE},push=true,rewrite-timestamp=true"
+          rm -rf "$DOCKER_CONFIG"
+          scanned="$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/scanned.json")"
+          pushed="$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/pushed.json")"
+          if [[ "$pushed" != "$scanned" || ! "$pushed" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::pushed digest ${pushed} is not the scanned image's ${scanned}"
+            exit 1
+          fi
+          echo "digest=${pushed}" >> "$GITHUB_OUTPUT"
+          echo "Pushed \`${IMAGE#*/}\` as \`${pushed}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  bump:
+    needs: image
+    runs-on: yakir
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # The token's claims name this engine's commit, whose script runs.
+      id-token: write
+    steps:
+      - id: engine
+        name: Locate this engine's commit
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const jwt = await core.getIDToken();
+            const claims = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString());
+            const [repository] = claims.job_workflow_ref.split('/.github/');
+            core.setOutput('repository', repository);
+            core.setOutput('sha', claims.job_workflow_sha);
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.engine.outputs.repository }}
+          ref: ${{ steps.engine.outputs.sha }}
+          path: engine
+          persist-credentials: false
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.deployments-repository }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/${{ inputs.deployments-repository }}
+          token: ${{ steps.app.outputs.token }}
+          path: deployments
+      - id: pin
+        name: Pin the digest
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          script: |
+            const fs = require('node:fs');
+            const { withPin } = require(`${process.env.GITHUB_WORKSPACE}/engine/scripts/bump.js`);
+            const file = `${process.env.GITHUB_WORKSPACE}/deployments/apps/${process.env.APP}/values.yaml`;
+            const before = fs.readFileSync(file, 'utf8');
+            const after = withPin(before, `${process.env.GITHUB_SHA}@${process.env.DIGEST}`);
+            fs.writeFileSync(file, after);
+            core.setOutput('changed', String(before !== after));
+            // The App's bot account, the author of the bump commit.
+            const { data: bot } = await github.rest.users.getByUsername({ username: `${process.env.SLUG}[bot]` });
+            core.setOutput('bot-id', String(bot.id));
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+      - id: push
+        name: Push the bump branch
+        if: steps.pin.outputs.changed == 'true'
+        working-directory: deployments
+        env:
+          SLUG: ${{ steps.app.outputs.app-slug }}
+          BOT_ID: ${{ steps.pin.outputs.bot-id }}
+          SOURCE: ${{ github.repository }}
+        run: |
+          branch="bump/${APP}"
+          echo "base=$(git rev-parse --abbrev-ref HEAD)" >> "$GITHUB_OUTPUT"
+          git switch --quiet -C "$branch"
+          git -c "user.name=${SLUG}[bot]" -c "user.email=${BOT_ID}+${SLUG}[bot]@users.noreply.github.com" \
+            commit --quiet -am "chore(${APP}): deploy ${SOURCE}@${GITHUB_SHA::12}"
+          # The newest build wins: the branch is always the default branch plus one pin.
+          git push --force --quiet origin "$branch"
+      - name: Open the bump pull request unless one is open
+        if: steps.pin.outputs.changed == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          script: |
+            const { APP, DIGEST, BASE, SOURCE, GITHUB_SHA: sha } = process.env;
+            const repo = { owner: context.repo.owner, repo: process.env.DEPLOYMENTS };
+            const head = `bump/${APP}`;
+            const open = await github.rest.pulls.list({ ...repo, state: 'open', head: `${repo.owner}:${head}` });
+            if (open.data.length) {
+              core.info(`#${open.data[0].number} updated`);
+              return;
+            }
+            const { data: pr } = await github.rest.pulls.create({
+              ...repo, head, base: BASE, title: `chore(${APP}): deploy ${sha.slice(0, 12)}`,
+              body: `Image \`factory/${APP}:${sha}\` built from ${SOURCE}@${sha}, digest \`${DIGEST}\`.`,
+            });
+            core.info(`#${pr.number} opened`);
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+          BASE: ${{ steps.push.outputs.base }}
+          SOURCE: ${{ github.repository }}
+          DEPLOYMENTS: ${{ inputs.deployments-repository }}

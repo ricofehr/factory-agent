@@ -1,4 +1,6 @@
 self-hosted-runner:
-  # The ARC scale sets on the yakir cluster (ai-factory, docs/github-runners.md).
+  # The ARC scale sets on the yakir cluster (ai-factory, docs/github-runners.md):
+  # every enrolled repository's, and the build repositories' second one.
   labels:
     - yakir
+    - yakir-build
