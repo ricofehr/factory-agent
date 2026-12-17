@@ -35,4 +35,4 @@ jobs:
       - name: Script syntax
         run: for f in scripts/*.js; do node --check "$f"; done
       - name: Script tests
-        run: node --test tests/
+        run: node --test tests/*.test.js
