@@ -112,10 +112,11 @@ with Contents, Issues and Pull requests read and write. Pushes made with the run
 | `setup-command` | none | Run as root before the agent, on the default branch's version of the repository, at most 15 minutes. Install tools outside the checkout and system-wide (`/opt`, `/usr/local/bin`): the agent runs as another user with its own `HOME`, and the job refuses to start the agent if `PATH` or a variable set by setup leads into the checkout, or if setup hard-linked files into it |
 | `llm-url` | the in-cluster LiteLLM Service | |
 | `llm-model` | `qwen3-coder-next` | Every model name Claude Code asks for maps to it |
+| `llm-max-parallel` | `2` | This run's share of the key's `max_parallel_requests` (the whole of it when the repository runs one agent at a time), and at least 2 for the two parallel reviews of an apply. On the local backend the agent runs no background or forked subagent, only its main loop spawns subagents, and at most this many run at once. A short burst over the limit (parallel WebFetch calls) gets a 429 that Claude Code retries |
 
 Limits are the engine's: a plan agent stops after 85 minutes or 150 turns, an apply agent after
 175 minutes or 400 turns. Either way the issue gets `factory:failed` and a comment naming the
-limit.
+limit. A run the model API ended is reported with the HTTP status and error type.
 
 The redacted transcript is kept as a workflow artifact for 14 days; on a public repository,
 artifacts are public.
@@ -128,6 +129,7 @@ artifacts are public.
 | `.github/actions/setup/` | Toolchain, repository setup, branch and start point |
 | `toolchain/` | The agent's CLI tools, locked |
 | `scripts/run-agent.sh` | Runs `claude -p` on one phase with the chosen backend and limits |
+| `scripts/stop-reason.js` | Why the agent stopped, read from its transcript, in a shape safe for a comment |
 | `scripts/handoff.sh` | The diff, result and redacted transcript handed to the publish job |
 | `scripts/authorize.js`, `scripts/publish.js` | The model-free decisions and every GitHub side effect |
 | `prompts/` | The plan and apply instructions given to the agent |

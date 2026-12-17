@@ -27,8 +27,8 @@ The owner approved the OpenSpec change named in the run parameters. Your job in 
 3. Run every linter, formatter and test the repository's rules name, on the whole diff against
    the default branch from the run parameters. Fix what fails, at most five rounds.
 4. Run the repository's `quality-reviewer` and `security-reviewer` agents on that diff, in
-   parallel. Fix every HIGH and MEDIUM finding, then run the check of step 3 again. At most three
-   review rounds.
+   parallel, or one after the other if a second agent is refused. Fix every HIGH and MEDIUM
+   finding, then run the check of step 3 again. At most three review rounds.
 5. Write the result file.
 
 If a step still fails after its rounds, or the change cannot be implemented as approved (it is

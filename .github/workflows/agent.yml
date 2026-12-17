@@ -27,6 +27,12 @@ on:
         description: The only model the local backend asks for
         type: string
         default: qwen3-coder-next
+      llm-max-parallel:
+        description: >-
+          Requests the local backend may have in flight at once; at most the
+          max_parallel_requests of the repository's LiteLLM key
+        type: number
+        default: 2
     secrets:
       app-client-id:
         description: Client ID of the factory-author GitHub App
@@ -178,6 +184,7 @@ jobs:
         env: &agent-env
           FACTORY_LLM_URL: ${{ inputs.llm-url }}
           FACTORY_LLM_MODEL: ${{ inputs.llm-model }}
+          FACTORY_LLM_MAX_PARALLEL: ${{ inputs.llm-max-parallel }}
           FACTORY_LLM_KEY: ${{ needs.authorize.outputs.backend == 'qwen' && secrets.llm-key || '' }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.authorize.outputs.backend == 'claude' && secrets.claude-oauth-token || '' }}
         shell: &root-shell /bin/bash --noprofile --norc -eo pipefail {0}
