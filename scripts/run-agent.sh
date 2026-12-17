@@ -10,6 +10,7 @@
 #   FACTORY_LLM_URL          LiteLLM endpoint (qwen)
 #   FACTORY_LLM_MODEL        the one model asked for (qwen)
 #   FACTORY_LLM_KEY          the repository's LiteLLM key (qwen)
+#   FACTORY_LLM_MAX_PARALLEL requests the key lets run at once (qwen)
 #   CLAUDE_CODE_OAUTH_TOKEN  the subscription token (claude)
 #   FACTORY_CHANGE, FACTORY_BRANCH, FACTORY_DEFAULT_BRANCH
 #                            run parameters handed to the prompt
@@ -60,6 +61,7 @@ configure_backend() {
         export "${var}=${FACTORY_LLM_MODEL}"
       done
       export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+      limit_parallel_requests || return 1
       unset CLAUDE_CODE_OAUTH_TOKEN
       ;;
     claude)
@@ -75,6 +77,22 @@ configure_backend() {
       ;;
   esac
   unset FACTORY_LLM_KEY ANTHROPIC_API_KEY
+}
+
+# Keeps the agent's subagents within the key's parallel limit, which the
+# gateway enforces with a 429: no background subagent runs beside the main
+# loop (a fork runs in the background too), only the main loop spawns, and the
+# subagents it waits on are capped. A short burst over the limit (parallel
+# WebFetch calls) is left to Claude Code's retries.
+limit_parallel_requests() {
+  local limit="${FACTORY_LLM_MAX_PARALLEL:-}"
+  if [[ ! "${limit}" =~ ^[1-9][0-9]*$ ]]; then
+    err "llm-max-parallel must be a positive whole number, not '${limit}'"
+    return 1
+  fi
+  export CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 CLAUDE_CODE_FORK_SUBAGENT=0
+  export CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1
+  export CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS="${limit}"
 }
 
 build_prompt() {
@@ -96,22 +114,6 @@ fail_with() {
   return 1
 }
 
-# Prints the stop reason of the run's final result event, or "none".
-stop_reason() {
-  [[ -f "${LOG_FILE}" ]] || { echo none; return 0; }
-  node -e '
-    const lines = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n");
-    let reason = "none";
-    for (const line of lines) {
-      try {
-        const event = JSON.parse(line);
-        if (event.type === "result") reason = event.subtype;
-      } catch (e) { /* a partial line from a killed run */ }
-    }
-    console.log(reason);
-  ' "${LOG_FILE}"
-}
-
 main() {
   local phase="$1" max_turns="$2" minutes="$3"
   if [[ "${phase}" != "plan" && "${phase}" != "apply" ]]; then
@@ -119,7 +121,7 @@ main() {
     return 2
   fi
   rm -f "${RESULT_FILE}"
-  configure_backend || fail_with "the ${FACTORY_BACKEND} backend is not configured (missing secret)"
+  configure_backend || fail_with "the ${FACTORY_BACKEND} backend is not configured (see the job log)"
   # Set on its own line: a failure inside an argument's substitution would not
   # stop the script, and the agent would start without its instructions.
   local prompt
@@ -152,10 +154,13 @@ main() {
     fail_with "the agent was killed (exit 137), most likely out of memory"
   fi
   local reason
-  reason="$(stop_reason)"
+  reason="$(node "${ENGINE_DIR}/scripts/stop-reason.js" "${LOG_FILE}")"
   echo "run-agent: ${phase} ended with '${reason}' (exit ${status})"
   if [[ "${reason}" == "error_max_turns" ]]; then
     fail_with "the turn limit (${max_turns})"
+  fi
+  if [[ "${reason}" == api-error* ]]; then
+    fail_with "the model API refused requests (${reason#api-error })"
   fi
   if [[ "${status}" -ne 0 || "${reason}" != "success" ]]; then
     fail_with "the agent stopped with '${reason}' (exit ${status})"
