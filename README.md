@@ -185,7 +185,7 @@ Every trigger runs the default branch's copy of the caller, never a pull request
 
 | Job | Runs on | What it does |
 |---|---|---|
-| `image` | `yakir-build`, in a job container | Builds the Dockerfile with `buildctl` (pinned by SHA-256) against the daemon, with `APP_VERSION` = the commit and `SOURCE_DATE_EPOCH` = its time, to an OCI archive. Trivy (pinned) fails it on a HIGH or CRITICAL finding that has a fix. It then builds again, cached, pushing `<registry>/factory/<app>:<sha>`, and fails unless the pushed digest is the scanned one. |
+| `image` | `yakir-build`, in a job container | Builds the Dockerfile with `buildctl` (pinned by SHA-256) against the daemon, with `APP_VERSION` = the commit and `SOURCE_DATE_EPOCH` = its time, to an OCI layout directory (what Trivy reads). Trivy (pinned) fails it on a HIGH or CRITICAL finding that has a fix. It then builds again, cached, pushing `<registry>/factory/<app>:<sha>`, and fails unless the pushed digest is the scanned one. |
 | `bump` | `yakir` | Sets the one `tag:` line of `apps/<app>/values.yaml` in the deployments repository to `<sha>@sha256:<digest>` (`scripts/bump.js`). It pushes branch `bump/<app>`, always the default branch plus that commit, as the App, and opens a pull request unless one is open. |
 
 The registry credentials reach `buildctl` only; BuildKit passes them to the daemon per session,
