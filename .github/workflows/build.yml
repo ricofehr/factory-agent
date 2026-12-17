@@ -104,7 +104,8 @@ jobs:
         run: |
           git config --global --add safe.directory "$PWD"
           epoch="$(git log -1 --format=%ct)"
-          # The same build twice: once to a file for the scan, once pushed. The
+          # The same build twice: once to an OCI layout directory for the scan (Trivy
+          # reads OCI images only as a directory), once pushed. The
           # second is cached and, timestamps pinned, yields the same image.
           {
             echo "--frontend=dockerfile.v0"
@@ -116,14 +117,14 @@ jobs:
           } > "$RUNNER_TEMP/build-args"
           mapfile -t args < "$RUNNER_TEMP/build-args"
           buildctl build "${args[@]}" --metadata-file "$RUNNER_TEMP/scanned.json" \
-            --output "type=oci,dest=$RUNNER_TEMP/image.tar,rewrite-timestamp=true"
+            --output "type=oci,dest=$RUNNER_TEMP/image,tar=false,rewrite-timestamp=true"
       - name: Scan
         run: |
-          trivy image --quiet --input "$RUNNER_TEMP/image.tar" --severity HIGH,CRITICAL --format table \
+          trivy image --quiet --input "$RUNNER_TEMP/image" --severity HIGH,CRITICAL --format table \
             --output "$RUNNER_TEMP/scan.txt"
           { echo '### Trivy (HIGH, CRITICAL)'; echo '```'; cat "$RUNNER_TEMP/scan.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           # Only a finding with a fix stops the push.
-          trivy image --quiet --input "$RUNNER_TEMP/image.tar" --severity HIGH,CRITICAL --ignore-unfixed \
+          trivy image --quiet --input "$RUNNER_TEMP/image" --severity HIGH,CRITICAL --ignore-unfixed \
             --exit-code 1 --format table
       - id: push
         name: Push
