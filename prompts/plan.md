@@ -33,7 +33,15 @@ implement anything in this run.
    - there is no user to confirm anything: the proposal is reviewed on the pull request;
    - the proposal's Impact section names the branch from the run parameters;
    - each task says how its completion is verified;
-   - run `openspec validate <change> --strict` and fix what it reports.
+   - for each capability your change adds that has no spec under `openspec/specs/` yet, the
+     delta spec starts with a `## Purpose` section, before its requirements: a sentence or two,
+     **at least 50 characters**, on what the capability is for, never a placeholder such as
+     "TBD". Archiving the change after merge creates that capability's spec from it, and the
+     archive fails on a missing, placeholder or shorter Purpose. Never edit the Purpose of an
+     existing spec, even a placeholder: mention it in the summary instead;
+   - run `openspec validate <change> --strict` and fix what it reports, then check every new
+     capability's delta spec has its Purpose of 50 characters or more (validate does not check
+     it).
    Then write the result file with `"outcome": "proposal"`.
 
 ## Rules
