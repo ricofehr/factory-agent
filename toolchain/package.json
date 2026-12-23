@@ -3,7 +3,7 @@
   "private": true,
   "description": "The agent's CLI tools, installed with npm ci from the lock file so every run gets the same tree",
   "dependencies": {
-    "@anthropic-ai/claude-code": "2.1.348",
+    "@anthropic-ai/claude-code": "2.1.353",
     "@fission-ai/openspec": "2.4.1"
   }
 }
