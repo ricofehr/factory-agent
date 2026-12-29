@@ -237,7 +237,14 @@ jobs:
 | `scripts/authorize.js`, `scripts/publish.js` | The model-free decisions and every GitHub side effect |
 | `prompts/` | The plan and apply instructions given to the agent |
 
-Releases are tags (`v0.1.0`, …); callers pin the tag's commit SHA.
+## Releases
+
+Every merged `feat` (minor), `fix` (patch) or `<type>!` pull request is tagged and released by
+`.github/workflows/release.yml`, from the bullets it adds to `CHANGELOG/unreleased.md`; the notes then
+move to `CHANGELOG/CHANGELOG-X.Y.md`. The PR title's conventional type picks the bump; any other type
+releases nothing. The history is backfilled from v0.1.0. Callers pin a release's commit SHA, with the
+tag as a comment. The project is pre-1.0: the major stays 0, so never use a `<type>!` title until it
+is declared stable.
 
 ## Development
 
@@ -252,7 +259,7 @@ Antigravity (`agy`), with no configuration needed in your home directory:
 | `.claude/` | Claude Code agents, settings, helper scripts, and links to the shared skills. |
 | `.opencode/` | The agents for opencode. |
 | `openspec/` | Specs and in-flight changes. |
-| `.github/workflows/` | `lint` (required check) and `openspec-archive` (archives merged changes). |
+| `.github/workflows/` | `lint` (required check), `openspec-archive` (archives merged changes), and `release` / `release-notes` (release merged changes, check their notes). |
 
 Start a task with `/new-task <what you want>` (Claude Code) or by asking the agent to run the
 `new-task` skill. Prerequisites: `git`, `gh` (authenticated), and the `openspec` CLI.
