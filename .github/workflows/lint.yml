@@ -36,3 +36,5 @@ jobs:
         run: for f in scripts/*.js; do node --check "$f"; done
       - name: Script tests
         run: node --test tests/*.test.js
+      - name: Release script test
+        run: .github/scripts/release-test.sh
